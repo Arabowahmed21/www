@@ -1,0 +1,6 @@
+{
+  "name": "Kamba",
+  "description": "Mobile-first engagement task platform in Angola where registered users complete social media tasks for US creator campaigns and earn USDT.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,1811 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ------------------------------------------------------------------------
+    // Primitive Helpers (Auth -> Static -> Relational ordering)
+    // ------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    // Conta por telefone + palavra-passe (sem SMS): email técnico <dígitos>@phone.klientboost.app
+    function isPhoneAccount() {
+      return isSignedIn()
+        && request.auth.token.firebase.sign_in_provider == 'password'
+        && ('email' in request.auth.token)
+        && request.auth.token.email is string
+        && request.auth.token.email.matches('^[0-9]{8,20}@phone\\.klientboost\\.app$');
+    }
+
+    function isVerifiedUser() {
+      return isVerifiedEmail() || isPhoneAccount();
+    }
+
+    function isOwner(uid) {
+      return isVerifiedUser() && request.auth.uid == uid;
+    }
+
+    function hasTokenEmail() {
+      return ('email' in request.auth.token) && request.auth.token.email is string;
+    }
+
+    function isAdmin() {
+      return isVerifiedEmail() && (
+        request.auth.uid == '3ce6GLpSyMdbH1XrRQcpAXzBWCy1' ||
+        exists(/databases/$(database)/documents/kb_admins/$(request.auth.uid)) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isNonEmptyString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalTimestamp(data, key) {
+      return !(key in data) || data[key] == null || data[key] is timestamp;
+    }
+
+    function isNullOrAbsent(data, key) {
+      return !(key in data) || data[key] == null;
+    }
+
+    function intOrZero(data, key) {
+      return (key in data && data[key] is int) ? data[key] : 0;
+    }
+
+    function isOptionalNonNegInt(data, key) {
+      return !(key in data) || data[key] == null || (data[key] is int && data[key] >= 0);
+    }
+
+    function isValidEmail(val) {
+      return val is string && val.size() >= 3 && val.size() <= 254 && val.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$');
+    }
+
+    function isValidPhone(val) {
+      return val is string && val.size() >= 8 && val.size() <= 20 && val.matches('^\\+?[0-9]{8,20}$');
+    }
+
+    function hasValidNewUserCode(code) {
+      let counterPath = /databases/$(database)/documents/kb_counters/users;
+      let seq = existsAfter(counterPath) ? getAfter(counterPath).data.seq : 0;
+      let expected = seq < 10000
+        ? ('KB00' + string(seq))
+        : (seq < 100000 ? ('KB0' + string(seq)) : ('KB' + string(seq)));
+      return code is string
+        && code.size() == 8
+        && seq is int
+        && seq >= 4524
+        && seq <= 999999
+        && code == expected;
+    }
+
+    function minInt(a, b) {
+      return a < b ? a : b;
+    }
+
+    function isValidUserCode(val) {
+      return val is string && (
+        (val.size() == 8 && val.matches('^KB[0-9]{6}$')) ||
+        (val.size() == 9 && val.matches('^KB [0-9]{6}$'))
+      );
+    }
+
+    function isValidInviteCode(val) {
+      return val is string && val.size() >= 6 && val.size() <= 12 && val.matches('^[A-Z0-9]{6,12}$');
+    }
+
+    function isValidPlanCode(val) {
+      return val is string && val.size() >= 2 && val.size() <= 8 && val.matches('^[A-Z0-9]{2,8}$');
+    }
+
+    function isValidDayKey(val) {
+      return val is string && val.size() == 10 && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isValidTransactionId(val) {
+      return val is string && val.size() >= 4 && val.size() <= 120 && val == val.lower() && val.matches('^[a-z0-9_\\-\\.]+$');
+    }
+
+    function isValidSha256(val) {
+      return val is string && val.size() == 64 && val.matches('^[a-f0-9]{64}$');
+    }
+
+    function isValidUploadUrl(val) {
+      return val is string && (
+        (val.size() >= 16 && val.size() <= 120 && val.matches('^/api/uploads/[a-f0-9]{64}\\.(jpg|png|webp)$')) ||
+        (
+          val.size() >= 32
+          && val.size() <= 450000
+          && val.split(',').size() == 2
+          && val.split(',')[0] in ['data:image/jpeg;base64', 'data:image/png;base64', 'data:image/webp;base64']
+          && val.split(',')[1].size() >= 12
+        )
+      );
+    }
+
+    function isValidHttpsUrl(val, maxLen) {
+      return val is string && val.size() >= 10 && val.size() <= maxLen && val.matches('^https://.*$');
+    }
+
+    function isValidMethod(val) {
+      return val is string && val in ['USDT-BEP20', 'USDT-POL', 'USDT-TRC20'];
+    }
+
+    function isActiveMethod(val) {
+      return val is string && val in ['USDT-BEP20', 'USDT-POL'];
+    }
+
+    function isValidNetworkShort(val) {
+      return val is string && val in ['BEP20', 'POL', 'TRC20'];
+    }
+
+    function isActiveNetworkShort(val) {
+      return val is string && val in ['BEP20', 'POL'];
+    }
+
+    function isValidUsdtAddressShort(network, addr) {
+      return addr is string && (
+        (network in ['BEP20', 'POL'] && addr.size() == 42 && addr.matches('^0x[a-fA-F0-9]{40}$')) ||
+        (network == 'TRC20' && addr.size() == 34 && addr.matches('^T[1-9A-HJ-NP-Za-km-z]{33}$'))
+      );
+    }
+
+    function isValidUsdtAddressMethod(method, addr) {
+      return addr is string && (
+        (method in ['USDT-BEP20', 'USDT-POL'] && addr.size() == 42 && addr.matches('^0x[a-fA-F0-9]{40}$')) ||
+        (method == 'USDT-TRC20' && addr.size() == 34 && addr.matches('^T[1-9A-HJ-NP-Za-km-z]{33}$'))
+      );
+    }
+
+    function isValidSocialNetwork(val) {
+      return val is string && val in ['tiktok', 'facebook', 'youtube', 'instagram'];
+    }
+
+    function isValidActionType(val) {
+      return val is string && val in ['watch_video', 'visit_site', 'follow_page'];
+    }
+
+    function isValidAncestorList(arr, maxLen) {
+      return arr is list
+        && arr.size() <= maxLen
+        && (arr.size() == 0 || isValidId(arr[0]))
+        && (arr.size() < 2 || isValidId(arr[1]))
+        && (arr.size() < 3 || isValidId(arr[2]));
+    }
+
+    function isActiveUser(uid) {
+      return get(/databases/$(database)/documents/kb_users/$(uid)).data.status == 'active';
+    }
+
+    function isPaidPlanData(pData) {
+      return pData.isActive == true
+        && ('depositCents' in pData)
+        && pData.depositCents is int
+        && pData.depositCents > 0;
+    }
+
+    function isPaidActivePlan(planCode) {
+      let planPath = /databases/$(database)/documents/kb_plans/$(planCode);
+      return isValidPlanCode(planCode)
+        && exists(planPath)
+        && isPaidPlanData(get(planPath).data);
+    }
+
+    function isActiveIntern(uData) {
+      let internPath = /databases/$(database)/documents/kb_plans/INTERN;
+      return uData.currentPlan == 'INTERN'
+        && ('internStartedAt' in uData) && uData.internStartedAt is timestamp
+        && ('internExpiresAt' in uData) && uData.internExpiresAt is timestamp
+        && request.time < uData.internExpiresAt
+        && request.time < uData.internStartedAt + duration.value(90, 'd')
+        && exists(internPath)
+        && get(internPath).data.isActive == true;
+    }
+
+    function hasActiveTaskPlan(uid) {
+      let uPath = /databases/$(database)/documents/kb_users/$(uid);
+      return exists(uPath)
+        && get(uPath).data.status == 'active'
+        && (isPaidActivePlan(get(uPath).data.currentPlan) || isActiveIntern(get(uPath).data));
+    }
+
+    function activePlanData(uid) {
+      return get(/databases/$(database)/documents/kb_plans/$(get(/databases/$(database)/documents/kb_users/$(uid)).data.currentPlan)).data;
+    }
+
+    function underDailyTaskLimit(uid, dayKey) {
+      let countPath = /databases/$(database)/documents/kb_daily_task_counts/$(uid + '__' + dayKey);
+      return !exists(countPath) || get(countPath).data.count < activePlanData(uid).dailyTasks;
+    }
+
+    function canActivateOverPlan(uData) {
+      let code = ('currentPlan' in uData && uData.currentPlan is string) ? uData.currentPlan : 'NONE';
+      return code in ['NONE', 'F0', 'F1', 'F2', 'F3', 'F4', 'F5']
+        || (code == 'INTERN' && !isActiveIntern(uData))
+        || (code != 'INTERN' && !isPaidActivePlan(code));
+    }
+
+    function canOwnerActivateInternUser(uid) {
+      let d = request.resource.data;
+      let p = resource.data;
+      let internPath = /databases/$(database)/documents/kb_plans/INTERN;
+      return request.auth.uid == uid
+        && ('currentPlan' in d) && d.currentPlan == 'INTERN'
+        && d.diff(p).affectedKeys().hasOnly([
+          'currentPlan', 'planEffectiveDate', 'internStartedAt', 'internExpiresAt', 'updatedAt'
+        ])
+        && ('status' in p) && p.status == 'active'
+        && (!('internStartedAt' in p) || p.internStartedAt == null)
+        && (!('internExpiresAt' in p) || p.internExpiresAt == null)
+        && (!('currentPlan' in p) || p.currentPlan in ['NONE', 'INTERN', 'F0', 'F1', 'F2', 'F3', 'F4', 'F5'])
+        && ('planEffectiveDate' in d) && d.planEffectiveDate == request.time
+        && ('internStartedAt' in d) && d.internStartedAt == request.time
+        && ('internExpiresAt' in d) && d.internExpiresAt is timestamp
+        && d.internExpiresAt >= request.time + duration.value(88, 'd')
+        && d.internExpiresAt <= request.time + duration.value(92, 'd')
+        && exists(internPath)
+        && get(internPath).data.isActive == true;
+    }
+
+    function hasValidVipWalletDelta(wBefore, wAfter, deposit) {
+      let oldBal = wBefore.balanceCents;
+      let oldRech = ('rechargeBalanceCents' in wBefore && wBefore.rechargeBalanceCents is int) ? wBefore.rechargeBalanceCents : 0;
+      let oldVip = ('vipActivatedDepositCents' in wBefore && wBefore.vipActivatedDepositCents is int) ? wBefore.vipActivatedDepositCents : 0;
+      let fromRech = oldRech < deposit ? oldRech : deposit;
+      let newRech = ('rechargeBalanceCents' in wAfter && wAfter.rechargeBalanceCents is int) ? wAfter.rechargeBalanceCents : 0;
+      let newVip = ('vipActivatedDepositCents' in wAfter && wAfter.vipActivatedDepositCents is int) ? wAfter.vipActivatedDepositCents : 0;
+      return oldBal is int && oldBal >= 0
+        && oldRech >= 0 && oldVip >= 0
+        && deposit is int && deposit > 0
+        && (oldBal + oldRech) >= deposit
+        && wAfter.balanceCents == (oldBal - (deposit - fromRech))
+        && newRech == (oldRech - fromRech)
+        && newVip == (oldVip + deposit);
+    }
+
+    function checkVipUserWalletLink(uid, deposit) {
+      let wPath = /databases/$(database)/documents/kb_wallets/$(uid);
+      return exists(wPath)
+        && existsAfter(wPath)
+        && hasValidVipWalletDelta(get(wPath).data, getAfter(wPath).data, deposit)
+        && ('lastVipTxId' in getAfter(wPath).data)
+        && isValidId(getAfter(wPath).data.lastVipTxId);
+    }
+
+    function checkVipUserPlan(uid, newPlan) {
+      let planPath = /databases/$(database)/documents/kb_plans/$(newPlan);
+      return exists(planPath)
+        && isPaidPlanData(get(planPath).data)
+        && checkVipUserWalletLink(uid, get(planPath).data.depositCents);
+    }
+
+    function canOwnerActivateVipUser(uid) {
+      let d = request.resource.data;
+      let p = resource.data;
+      return request.auth.uid == uid
+        && d.diff(p).affectedKeys().hasOnly(['currentPlan', 'planEffectiveDate', 'updatedAt'])
+        && ('currentPlan' in d) && isValidPlanCode(d.currentPlan)
+        && ('planEffectiveDate' in d) && d.planEffectiveDate == request.time
+        && ('status' in p) && p.status == 'active'
+        && (!('currentPlan' in p) || d.currentPlan != p.currentPlan)
+        && canActivateOverPlan(p)
+        && checkVipUserPlan(uid, d.currentPlan);
+    }
+
+    function checkVipWalletTxData(uid, newPlan, deposit, tx) {
+      return tx.userId == uid
+        && tx.type == 'vip_activation'
+        && tx.referenceId == newPlan
+        && tx.amountCents == (0 - deposit);
+    }
+
+    function checkVipWalletTx(uid, txId, newPlan, deposit) {
+      let txPath = /databases/$(database)/documents/kb_transactions/$(txId);
+      return !exists(txPath)
+        && existsAfter(txPath)
+        && checkVipWalletTxData(uid, newPlan, deposit, getAfter(txPath).data);
+    }
+
+    function checkVipWalletPlan(uid, wBefore, wAfter, txId, newPlan) {
+      let planPath = /databases/$(database)/documents/kb_plans/$(newPlan);
+      return exists(planPath)
+        && isPaidPlanData(get(planPath).data)
+        && hasValidVipWalletDelta(wBefore, wAfter, get(planPath).data.depositCents)
+        && checkVipWalletTx(uid, txId, newPlan, get(planPath).data.depositCents);
+    }
+
+    function checkVipWalletUserData(uid, wBefore, wAfter, txId, uBefore, uAfter) {
+      return ('status' in uBefore) && uBefore.status == 'active'
+        && ('currentPlan' in uAfter) && isValidPlanCode(uAfter.currentPlan)
+        && (!('currentPlan' in uBefore) || uAfter.currentPlan != uBefore.currentPlan)
+        && canActivateOverPlan(uBefore)
+        && checkVipWalletPlan(uid, wBefore, wAfter, txId, uAfter.currentPlan);
+    }
+
+    function checkVipWalletUserLink(uid, wBefore, wAfter, txId) {
+      let uPath = /databases/$(database)/documents/kb_users/$(uid);
+      return exists(uPath)
+        && existsAfter(uPath)
+        && checkVipWalletUserData(uid, wBefore, wAfter, txId, get(uPath).data, getAfter(uPath).data);
+    }
+
+    function canOwnerActivateVipWallet(uid) {
+      let d = request.resource.data;
+      let p = resource.data;
+      return request.auth.uid == uid
+        && d.diff(p).affectedKeys().hasOnly([
+          'balanceCents', 'rechargeBalanceCents', 'vipActivatedDepositCents', 'lastVipTxId', 'updatedAt'
+        ])
+        && ('balanceCents' in d) && d.balanceCents is int && d.balanceCents >= 0
+        && ('rechargeBalanceCents' in d) && d.rechargeBalanceCents is int && d.rechargeBalanceCents >= 0
+        && ('vipActivatedDepositCents' in d) && d.vipActivatedDepositCents is int && d.vipActivatedDepositCents > 0
+        && ('lastVipTxId' in d) && isValidId(d.lastVipTxId)
+        && (!('lastVipTxId' in p) || p.lastVipTxId != d.lastVipTxId)
+        && checkVipWalletUserLink(uid, p, d, d.lastVipTxId);
+    }
+
+    function checkVipTxData(txId, d, wBefore, wAfter, uBefore, uAfter) {
+      let totalBefore = wBefore.balanceCents + (('rechargeBalanceCents' in wBefore && wBefore.rechargeBalanceCents is int) ? wBefore.rechargeBalanceCents : 0);
+      let totalAfter = wAfter.balanceCents + (('rechargeBalanceCents' in wAfter && wAfter.rechargeBalanceCents is int) ? wAfter.rechargeBalanceCents : 0);
+      return d.referenceId == uAfter.currentPlan
+        && d.userCode == uBefore.userCode
+        && d.balanceBeforeCents == totalBefore
+        && d.balanceAfterCents == totalAfter
+        && d.balanceAfterCents == (d.balanceBeforeCents + d.amountCents)
+        && ('lastVipTxId' in wAfter)
+        && wAfter.lastVipTxId == txId;
+    }
+
+    function canOwnerCreateVipTx(txId) {
+      let d = request.resource.data;
+      let uid = request.auth.uid;
+      let wPath = /databases/$(database)/documents/kb_wallets/$(uid);
+      let uPath = /databases/$(database)/documents/kb_users/$(uid);
+      return d.userId == uid
+        && d.type == 'vip_activation'
+        && ('account' in d) && d.account in ['withdrawable', 'recharge']
+        && d.amountCents < 0
+        && (!('adminId' in d) || d.adminId == null)
+        && exists(wPath) && existsAfter(wPath)
+        && exists(uPath) && existsAfter(uPath)
+        && checkVipTxData(txId, d, get(wPath).data, getAfter(wPath).data, get(uPath).data, getAfter(uPath).data);
+    }
+
+    function canOwnerUnlockInternWallet(uid) {
+      let userPath = /databases/$(database)/documents/kb_users/$(uid);
+      let uData = get(userPath).data;
+      let oldLocked = intOrZero(existing(), 'internLockedCents');
+      let txId = incoming().lastInternUnlockTxId;
+      let txPath = /databases/$(database)/documents/kb_transactions/$(txId);
+      return isOwner(uid)
+        && exists(userPath)
+        && uData.status == 'active'
+        && ('internStartedAt' in uData) && uData.internStartedAt is timestamp
+        && ('internExpiresAt' in uData) && uData.internExpiresAt is timestamp
+        && request.time >= uData.internExpiresAt
+        && request.time >= uData.internStartedAt + duration.value(90, 'd')
+        && oldLocked > 0
+        && ('internLockedCents' in incoming()) && incoming().internLockedCents == 0
+        && incoming().balanceCents == (existing().balanceCents + oldLocked)
+        && !isNullOrAbsent(incoming(), 'lastInternUnlockTxId')
+        && isValidId(txId)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'balanceCents', 'internLockedCents', 'lastInternUnlockTxId', 'updatedAt'
+        ])
+        && existsAfter(txPath)
+        && getAfter(txPath).data.userId == uid
+        && getAfter(txPath).data.type == 'intern_unlock'
+        && getAfter(txPath).data.amountCents == oldLocked;
+    }
+
+    function canOwnerCreateInternUnlockTx(txId) {
+      let uid = request.auth.uid;
+      let walletPath = /databases/$(database)/documents/kb_wallets/$(uid);
+      let oldLocked = intOrZero(get(walletPath).data, 'internLockedCents');
+      return incoming().userId == uid
+        && incoming().type == 'intern_unlock'
+        && ('account' in incoming()) && incoming().account == 'withdrawable'
+        && oldLocked > 0
+        && incoming().amountCents == oldLocked
+        && isNullOrAbsent(incoming(), 'adminId')
+        && incoming().balanceBeforeCents == get(walletPath).data.balanceCents
+        && incoming().balanceAfterCents == getAfter(walletPath).data.balanceCents
+        && incoming().balanceAfterCents == (incoming().balanceBeforeCents + oldLocked)
+        && !isNullOrAbsent(getAfter(walletPath).data, 'lastInternUnlockTxId')
+        && getAfter(walletPath).data.lastInternUnlockTxId == txId;
+    }
+
+    function settingsPath() {
+      return /databases/$(database)/documents/kb_settings/global;
+    }
+
+    function hasValidRechargeBounds(method, amountCents, walletAddr) {
+      let hasS = exists(settingsPath());
+      let s = hasS ? get(settingsPath()).data : {};
+      let isPol = method == 'USDT-POL';
+      let minC = isPol
+        ? ((hasS && ('minRechargePolCents' in s) && s.minRechargePolCents is int && s.minRechargePolCents >= 100) ? s.minRechargePolCents : 1000)
+        : (hasS ? s.minRechargeBep20Cents : 1000);
+      let maxC = isPol
+        ? ((hasS && ('maxRechargePolCents' in s) && s.maxRechargePolCents is int && s.maxRechargePolCents >= minC) ? s.maxRechargePolCents : 50000000)
+        : (hasS ? s.maxRechargeBep20Cents : 20000000);
+      let expAddr = isPol
+        ? ((hasS && ('polAddress' in s) && s.polAddress is string && isValidUsdtAddressShort('POL', s.polAddress)) ? s.polAddress : '0x54488cef7ba88516bb14d04d253294f9288c02b0')
+        : (hasS ? s.bep20Address : '0x54488cef7ba88516bb14d04d253294f9288c02b0');
+      return isValidUsdtAddressMethod(method, walletAddr)
+        && amountCents >= minC
+        && amountCents <= maxC
+        && walletAddr == expAddr;
+    }
+
+    function hasValidWithdrawalTerms(data) {
+      let hasS = exists(settingsPath());
+      let s = hasS ? get(settingsPath()).data : {};
+      let minW = hasS ? s.minWithdrawalCents : 100;
+      let maxW = hasS ? s.maxWithdrawalCents : 5000000;
+      let bps = hasS ? s.withdrawalFeeBps : 500;
+      let expectedFee = int((data.amountCents * bps + 5000) / 10000);
+      let u = get(/databases/$(database)/documents/kb_users/$(request.auth.uid)).data;
+      return data.amountCents >= minW
+        && data.amountCents <= maxW
+        && data.feeCents == expectedFee
+        && data.finalAmountCents == (data.amountCents - expectedFee)
+        && data.finalAmountCents > 0
+        && data.userCode == u.userCode
+        && data.userName == u.name
+        && u.hasFundPassword == true
+        && !isNullOrAbsent(u, 'savedWithdrawNetwork')
+        && !isNullOrAbsent(u, 'savedWithdrawAddress')
+        && isActiveNetworkShort(u.savedWithdrawNetwork)
+        && data.method == ('USDT-' + u.savedWithdrawNetwork)
+        && data.withdrawalAddress == u.savedWithdrawAddress;
+    }
+
+    function isFreshOwnedPath(docPath) {
+      return existsAfter(docPath)
+        && getAfter(docPath).data.userId == request.auth.uid
+        && getAfter(docPath).data.createdAt == request.time;
+    }
+
+    function hasValidReferralOnCreate(uid) {
+      let hasInv = !isNullOrAbsent(incoming(), 'invitedBy');
+      return (!hasInv && isNullOrAbsent(incoming(), 'invitedByCode') && incoming().ancestorIds.size() == 0)
+        || (
+          hasInv
+          && incoming().invitedBy != uid
+          && !isNullOrAbsent(incoming(), 'invitedByCode')
+          && isValidInviteCode(incoming().invitedByCode)
+          && exists(/databases/$(database)/documents/kb_invite_codes/$(incoming().invitedByCode))
+          && get(/databases/$(database)/documents/kb_invite_codes/$(incoming().invitedByCode)).data.ownerUid == incoming().invitedBy
+          && incoming().ancestorIds.size() >= 1
+          && incoming().ancestorIds[0] == incoming().invitedBy
+          && existsAfter(/databases/$(database)/documents/kb_invitations/$(uid))
+        );
+    }
+
+    function matchesTaskAndUser(data) {
+      let u = get(/databases/$(database)/documents/kb_users/$(request.auth.uid)).data;
+      let tk = get(/databases/$(database)/documents/kb_tasks/$(data.taskId)).data;
+      return data.userCode == u.userCode
+        && data.taskLinkUrl == tk.linkUrl
+        && data.network == tk.network
+        && data.actionType == tk.actionType;
+    }
+
+    function hasValidPlanRequestCreate(data) {
+      let uPath = /databases/$(database)/documents/kb_users/$(request.auth.uid);
+      let u = get(uPath).data;
+      return exists(uPath)
+        && u.status == 'active'
+        && data.userCode == u.userCode
+        && data.fromPlan == u.currentPlan
+        && data.toPlan != u.currentPlan
+        && data.completedTasksCount == u.completedTasksCount
+        && !isPaidActivePlan(u.currentPlan)
+        && !isActiveIntern(u);
+    }
+
+    // ------------------------------------------------------------------------
+    // Validation Blueprints (called on BOTH create & update; never read resource)
+    // ------------------------------------------------------------------------
+    function isValidKbUser(data, uid) {
+      let reqKeys = [
+        'uid', 'userCode', 'name', 'phone', 'email', 'avatarKey', 'invitationCode',
+        'ancestorIds', 'currentPlan', 'planEffectiveDate', 'completedTasksCount',
+        'approvedTasksCount', 'rejectedTasksCount', 'hasFundPassword',
+        'role', 'status', 'preferredLanguage', 'createdAt', 'updatedAt'
+      ];
+      let allKeys = [
+        'uid', 'userCode', 'name', 'phone', 'email', 'avatarKey', 'invitationCode',
+        'invitedBy', 'invitedByCode', 'ancestorIds', 'currentPlan', 'planEffectiveDate',
+        'internStartedAt', 'internExpiresAt',
+        'completedTasksCount', 'approvedTasksCount', 'rejectedTasksCount', 'hasFundPassword',
+        'savedWithdrawNetwork', 'savedWithdrawAddress', 'role', 'status',
+        'preferredLanguage', 'createdAt', 'updatedAt'
+      ];
+      let withdrawPairOk = (
+        (isNullOrAbsent(data, 'savedWithdrawNetwork') && isNullOrAbsent(data, 'savedWithdrawAddress')) ||
+        (('savedWithdrawNetwork' in data) && ('savedWithdrawAddress' in data) &&
+          isValidNetworkShort(data.savedWithdrawNetwork) &&
+          isValidUsdtAddressShort(data.savedWithdrawNetwork, data.savedWithdrawAddress))
+      );
+      return data.keys().hasAll(reqKeys)
+        && data.keys().hasOnly(allKeys)
+        && data.uid == uid
+        && isValidUserCode(data.userCode)
+        && isNonEmptyString(data.name, 2, 120)
+        && isValidPhone(data.phone)
+        && isValidEmail(data.email)
+        && data.avatarKey is string && data.avatarKey in ['default', 'cyan', 'navy', 'emerald', 'slate', 'coral']
+        && isValidInviteCode(data.invitationCode)
+        && isOptionalString(data, 'invitedBy', 128)
+        && isOptionalString(data, 'invitedByCode', 16)
+        && isValidAncestorList(data.ancestorIds, 3)
+        && isValidPlanCode(data.currentPlan)
+        && data.planEffectiveDate is timestamp
+        && isOptionalTimestamp(data, 'internStartedAt')
+        && isOptionalTimestamp(data, 'internExpiresAt')
+        && data.completedTasksCount is int && data.completedTasksCount >= 0
+        && data.approvedTasksCount is int && data.approvedTasksCount >= 0
+        && data.rejectedTasksCount is int && data.rejectedTasksCount >= 0
+        && data.hasFundPassword is bool
+        && withdrawPairOk
+        && data.role is string && data.role in ['user', 'admin']
+        && data.status is string && data.status in ['active', 'blocked']
+        && data.preferredLanguage is string && data.preferredLanguage in ['pt', 'en']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidKbUserSecret(data, uid) {
+      let reqKeys = ['uid', 'failedAttempts', 'updatedAt'];
+      let allKeys = ['uid', 'fundPasswordHash', 'failedAttempts', 'lockedUntilMs', 'updatedAt'];
+      return data.keys().hasAll(reqKeys)
+        && data.keys().hasOnly(allKeys)
+        && data.uid == uid
+        && (isNullOrAbsent(data, 'fundPasswordHash') || (data.fundPasswordHash is string && data.fundPasswordHash.size() >= 59 && data.fundPasswordHash.size() <= 100 && data.fundPasswordHash.matches('^\\$2[aby]\\$[0-9]{2}\\$.*$')))
+        && data.failedAttempts is int && data.failedAttempts >= 0 && data.failedAttempts <= 20
+        && (isNullOrAbsent(data, 'lockedUntilMs') || (data.lockedUntilMs is int && data.lockedUntilMs >= 0))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidKbWallet(data, uid) {
+      let reqKeys = [
+        'userId', 'balanceCents', 'frozenCents', 'totalIncomeCents',
+        'totalFundIncomeCents', 'totalInvitationCents', 'totalRechargeCents',
+        'totalWithdrawalCents', 'updatedAt'
+      ];
+      let allKeys = [
+        'userId', 'balanceCents', 'rechargeBalanceCents', 'vipActivatedDepositCents',
+        'internLockedCents', 'frozenCents', 'totalIncomeCents',
+        'totalFundIncomeCents', 'totalInvitationCents', 'totalRechargeCents',
+        'totalWithdrawalCents', 'lastWithdrawalId', 'lastVipTxId',
+        'lastVipSweepTxId', 'lastInternUnlockTxId', 'updatedAt'
+      ];
+      return data.keys().hasAll(reqKeys)
+        && data.keys().hasOnly(allKeys)
+        && data.userId == uid
+        && data.balanceCents is int && data.balanceCents >= 0
+        && isOptionalNonNegInt(data, 'rechargeBalanceCents')
+        && isOptionalNonNegInt(data, 'vipActivatedDepositCents')
+        && isOptionalNonNegInt(data, 'internLockedCents')
+        && data.frozenCents is int && data.frozenCents >= 0
+        && data.totalIncomeCents is int && data.totalIncomeCents >= 0
+        && data.totalFundIncomeCents is int && data.totalFundIncomeCents >= 0
+        && data.totalInvitationCents is int && data.totalInvitationCents >= 0
+        && data.totalRechargeCents is int && data.totalRechargeCents >= 0
+        && data.totalWithdrawalCents is int && data.totalWithdrawalCents >= 0
+        && isOptionalString(data, 'lastWithdrawalId', 128)
+        && isOptionalString(data, 'lastVipTxId', 128)
+        && isOptionalString(data, 'lastVipSweepTxId', 128)
+        && isOptionalString(data, 'lastInternUnlockTxId', 128)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidKbTransaction(data) {
+      let reqKeys = [
+        'userId', 'userCode', 'type', 'amountCents', 'balanceBeforeCents',
+        'balanceAfterCents', 'referenceId', 'reason', 'createdAt'
+      ];
+      let allKeys = [
+        'userId', 'userCode', 'type', 'account', 'amountCents', 'balanceBeforeCents',
+        'balanceAfterCents', 'referenceId', 'adminId', 'reason', 'createdAt'
+      ];
+      return data.keys().hasAll(reqKeys)
+        && data.keys().hasOnly(allKeys)
+        && isValidId(data.userId)
+        && isValidUserCode(data.userCode)
+        && data.type is string && data.type in [
+          'recharge', 'withdrawal', 'withdrawal_freeze', 'withdrawal_refund',
+          'task_reward', 'invitation', 'rebate', 'admin_adjust', 'fund_income',
+          'vip_activation', 'balance_transfer', 'intern_unlock'
+        ]
+        && (isNullOrAbsent(data, 'account') || (data.account is string && data.account in ['withdrawable', 'recharge', 'intern_locked']))
+        && data.amountCents is int && data.amountCents != 0
+        && data.balanceBeforeCents is int && data.balanceBeforeCents >= 0
+        && data.balanceAfterCents is int && data.balanceAfterCents >= 0
+        && isValidId(data.referenceId)
+        && isOptionalString(data, 'adminId', 128)
+        && isNonEmptyString(data.reason, 1, 500)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidKbRecharge(data) {
+      let reqKeys = [
+        'userId', 'userCode', 'userName', 'userPhone', 'amountCents', 'amountSentCents',
+        'method', 'walletAddressShown', 'txHash', 'proofImageUrl', 'proofSha256',
+        'status', 'createdAt', 'updatedAt'
+      ];
+      let allKeys = [
+        'userId', 'userCode', 'userName', 'userPhone', 'amountCents', 'amountSentCents',
+        'method', 'walletAddressShown', 'txHash', 'proofImageUrl', 'proofSha256',
+        'status', 'adminId', 'adminNote', 'reviewedAt', 'createdAt', 'updatedAt'
+      ];
+      return data.keys().hasAll(reqKeys)
+        && data.keys().hasOnly(allKeys)
+        && isValidId(data.userId)
+        && isValidUserCode(data.userCode)
+        && isNonEmptyString(data.userName, 2, 120)
+        && isValidPhone(data.userPhone)
+        && data.amountCents is int && data.amountCents >= 100 && data.amountCents <= 500000000
+        && data.amountSentCents is int && data.amountSentCents >= 1 && data.amountSentCents <= 500000000
+        && isValidMethod(data.method)
+        && isNonEmptyString(data.walletAddressShown, 20, 80)
+        && isValidTransactionId(data.txHash)
+        && isValidUploadUrl(data.proofImageUrl)
+        && isValidSha256(data.proofSha256)
+        && data.status is string && data.status in ['pending', 'approved', 'rejected']
+        && isOptionalString(data, 'adminId', 128)
+        && isOptionalString(data, 'adminNote', 500)
+        && isOptionalTimestamp(data, 'reviewedAt')
+        && (data.status != 'rejected' || (('adminNote' in data) && isNonEmptyString(data.adminNote, 3, 500)))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidKbWithdrawal(data) {
+      let reqKeys = [
+        'userId', 'userCode', 'userName', 'userPhone', 'amountCents', 'feeCents',
+        'finalAmountCents', 'method', 'withdrawalAddress', 'fundPasswordVerified',
+        'freezeTxId', 'status', 'createdAt', 'updatedAt'
+      ];
+      let allKeys = [
+        'userId', 'userCode', 'userName', 'userPhone', 'amountCents', 'feeCents',
+        'finalAmountCents', 'method', 'withdrawalAddress', 'fundPasswordVerified',
+        'freezeTxId', 'status', 'adminId', 'adminTxHash', 'adminProofUrl',
+        'adminProofSha256', 'adminNote', 'reviewedAt', 'createdAt', 'updatedAt'
+      ];
+      let adminTxOk = isNullOrAbsent(data, 'adminTxHash') || isValidTransactionId(data.adminTxHash);
+      let adminProofOk = isNullOrAbsent(data, 'adminProofUrl') || isValidUploadUrl(data.adminProofUrl);
+      let adminShaOk = isNullOrAbsent(data, 'adminProofSha256') || isValidSha256(data.adminProofSha256);
+      return data.keys().hasAll(reqKeys)
+        && data.keys().hasOnly(allKeys)
+        && isValidId(data.userId)
+        && isValidUserCode(data.userCode)
+        && isNonEmptyString(data.userName, 2, 120)
+        && isValidPhone(data.userPhone)
+        && data.amountCents is int && data.amountCents >= 100 && data.amountCents <= 500000000
+        && data.feeCents is int && data.feeCents >= 0 && data.feeCents < data.amountCents
+        && data.finalAmountCents is int && data.finalAmountCents == (data.amountCents - data.feeCents)
+        && isValidMethod(data.method)
+        && isValidUsdtAddressMethod(data.method, data.withdrawalAddress)
+        && data.fundPasswordVerified == true
+        && isValidId(data.freezeTxId)
+        && data.status is string && data.status in ['pending', 'sent', 'rejected']
+        && isOptionalString(data, 'adminId', 128)
+        && adminTxOk
+        && adminProofOk
+        && adminShaOk
+        && isOptionalString(data, 'adminNote', 500)
+        && isOptionalTimestamp(data, 'reviewedAt')
+        && (data.status != 'sent' || (!isNullOrAbsent(data, 'adminTxHash') && !isNullOrAbsent(data, 'adminProofUrl') && !isNullOrAbsent(data, 'adminProofSha256')))
+        && (data.status != 'rejected' || (('adminNote' in data) && isNonEmptyString(data.adminNote, 3, 500)))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidKbTask(data) {
+      let keys = [
+        'title', 'titlePt', 'description', 'descriptionPt', 'network', 'actionType',
+        'linkUrl', 'rewardCents', 'planRequired', 'isActive', 'sortOrder',
+        'createdAt', 'updatedAt'
+      ];
+      return data.keys().hasAll(keys)
+        && data.keys().hasOnly(keys)
+        && isNonEmptyString(data.title, 3, 160)
+        && isNonEmptyString(data.titlePt, 3, 160)
+        && isNonEmptyString(data.description, 5, 1000)
+        && isNonEmptyString(data.descriptionPt, 5, 1000)
+        && isValidSocialNetwork(data.network)
+        && isValidActionType(data.actionType)
+        && isValidHttpsUrl(data.linkUrl, 500)
+        && data.rewardCents is int && data.rewardCents >= 1 && data.rewardCents <= 10000000
+        && isValidPlanCode(data.planRequired)
+        && data.isActive is bool
+        && data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 100000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidKbTaskSubmission(data, subId) {
+      let reqKeys = [
+        'userId', 'userCode', 'userName', 'taskId', 'taskTitle', 'network',
+        'actionType', 'taskLinkUrl', 'dayKey', 'rewardCents', 'linkOpenedAt',
+        'elapsedSeconds', 'proofImageUrl', 'proofSha256', 'status',
+        'createdAt', 'updatedAt'
+      ];
+      let allKeys = [
+        'userId', 'userCode', 'userName', 'taskId', 'taskTitle', 'network',
+        'actionType', 'taskLinkUrl', 'dayKey', 'rewardCents', 'linkOpenedAt',
+        'elapsedSeconds', 'proofImageUrl', 'proofSha256', 'rating', 'isInternReward',
+        'status', 'adminId', 'adminNote', 'reviewedAt', 'createdAt', 'updatedAt'
+      ];
+      return data.keys().hasAll(reqKeys)
+        && data.keys().hasOnly(allKeys)
+        && isValidId(data.userId)
+        && isValidUserCode(data.userCode)
+        && isNonEmptyString(data.userName, 2, 120)
+        && isValidId(data.taskId)
+        && isNonEmptyString(data.taskTitle, 3, 160)
+        && isValidSocialNetwork(data.network)
+        && isValidActionType(data.actionType)
+        && isValidHttpsUrl(data.taskLinkUrl, 500)
+        && isValidDayKey(data.dayKey)
+        && subId == (data.userId + '__' + data.taskId + '__' + data.dayKey)
+        && data.rewardCents is int && data.rewardCents >= 1 && data.rewardCents <= 10000000
+        && data.linkOpenedAt is timestamp
+        && data.elapsedSeconds is int && data.elapsedSeconds >= 0
+        && isValidUploadUrl(data.proofImageUrl)
+        && isValidSha256(data.proofSha256)
+        && (isNullOrAbsent(data, 'rating') || (data.rating is int && data.rating >= 1 && data.rating <= 5))
+        && (isNullOrAbsent(data, 'isInternReward') || data.isInternReward is bool)
+        && data.status is string && data.status in ['pending', 'approved', 'rejected']
+        && isOptionalString(data, 'adminId', 128)
+        && isOptionalString(data, 'adminNote', 500)
+        && isOptionalTimestamp(data, 'reviewedAt')
+        && (data.status != 'rejected' || (('adminNote' in data) && isNonEmptyString(data.adminNote, 3, 500)))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidKbPlan(data, code) {
+      let reqKeys = [
+        'code', 'name', 'namePt', 'description', 'descriptionPt', 'dailyTasks',
+        'rewardPerTaskCents', 'requiredCompletedTasks',
+        'inviteRatioL1Bps', 'inviteRatioL2Bps', 'inviteRatioL3Bps',
+        'rebateRatioL1Bps', 'rebateRatioL2Bps', 'rebateRatioL3Bps',
+        'sortOrder', 'isActive', 'updatedAt'
+      ];
+      let allKeys = [
+        'code', 'name', 'namePt', 'description', 'descriptionPt', 'dailyTasks',
+        'rewardPerTaskCents', 'depositCents', 'durationDays', 'requiredCompletedTasks',
+        'inviteRatioL1Bps', 'inviteRatioL2Bps', 'inviteRatioL3Bps',
+        'rebateRatioL1Bps', 'rebateRatioL2Bps', 'rebateRatioL3Bps',
+        'sortOrder', 'isActive', 'updatedAt'
+      ];
+      return data.keys().hasAll(reqKeys)
+        && data.keys().hasOnly(allKeys)
+        && isValidPlanCode(code)
+        && data.code == code
+        && isNonEmptyString(data.name, 2, 80)
+        && isNonEmptyString(data.namePt, 2, 80)
+        && isNonEmptyString(data.description, 5, 600)
+        && isNonEmptyString(data.descriptionPt, 5, 600)
+        && data.dailyTasks is int && data.dailyTasks >= 1 && data.dailyTasks <= 100
+        && data.rewardPerTaskCents is int && data.rewardPerTaskCents >= 1 && data.rewardPerTaskCents <= 10000000
+        && (!('depositCents' in data) || data.depositCents == null || (data.depositCents is int && data.depositCents >= 0 && data.depositCents <= 500000000))
+        && (isNullOrAbsent(data, 'durationDays') || (data.durationDays is int && data.durationDays >= 1 && data.durationDays <= 3650))
+        && data.requiredCompletedTasks is int && data.requiredCompletedTasks >= 0
+        && data.inviteRatioL1Bps is int && data.inviteRatioL1Bps >= 0 && data.inviteRatioL1Bps <= 5000
+        && data.inviteRatioL2Bps is int && data.inviteRatioL2Bps >= 0 && data.inviteRatioL2Bps <= 5000
+        && data.inviteRatioL3Bps is int && data.inviteRatioL3Bps >= 0 && data.inviteRatioL3Bps <= 5000
+        && data.rebateRatioL1Bps is int && data.rebateRatioL1Bps >= 0 && data.rebateRatioL1Bps <= 5000
+        && data.rebateRatioL2Bps is int && data.rebateRatioL2Bps >= 0 && data.rebateRatioL2Bps <= 5000
+        && data.rebateRatioL3Bps is int && data.rebateRatioL3Bps >= 0 && data.rebateRatioL3Bps <= 5000
+        && data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 1000
+        && data.isActive is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidKbPlanRequest(data) {
+      let reqKeys = [
+        'userId', 'userCode', 'userName', 'fromPlan', 'toPlan',
+        'completedTasksCount', 'status', 'createdAt', 'updatedAt'
+      ];
+      let allKeys = [
+        'userId', 'userCode', 'userName', 'fromPlan', 'toPlan',
+        'completedTasksCount', 'status', 'adminId', 'adminNote', 'createdAt', 'updatedAt'
+      ];
+      return data.keys().hasAll(reqKeys)
+        && data.keys().hasOnly(allKeys)
+        && isValidId(data.userId)
+        && isValidUserCode(data.userCode)
+        && isNonEmptyString(data.userName, 2, 120)
+        && isValidPlanCode(data.fromPlan)
+        && isValidPlanCode(data.toPlan)
+        && data.completedTasksCount is int && data.completedTasksCount >= 0
+        && data.status is string && data.status in ['pending', 'approved', 'rejected']
+        && isOptionalString(data, 'adminId', 128)
+        && isOptionalString(data, 'adminNote', 500)
+        && (data.status != 'rejected' || (('adminNote' in data) && isNonEmptyString(data.adminNote, 3, 500)))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidKbInvitation(data, invitedUid) {
+      let reqKeys = [
+        'inviterId', 'inviterCode', 'inviterName', 'ancestorIds',
+        'invitedUserId', 'invitedUserCode', 'invitedDisplayName', 'invitedPlan',
+        'totalRechargeCents', 'rechargeCount', 'firstChargeDone', 'rewardCents',
+        'rewardStatus', 'createdAt', 'updatedAt'
+      ];
+      let allKeys = [
+        'inviterId', 'inviterCode', 'inviterName', 'inviterL2Id', 'inviterL3Id', 'ancestorIds',
+        'invitedUserId', 'invitedUserCode', 'invitedDisplayName', 'invitedPlan',
+        'totalRechargeCents', 'rechargeCount', 'firstChargeDone', 'rewardCents',
+        'rewardStatus', 'createdAt', 'updatedAt'
+      ];
+      return data.keys().hasAll(reqKeys)
+        && data.keys().hasOnly(allKeys)
+        && isValidId(data.inviterId)
+        && isValidUserCode(data.inviterCode)
+        && isNonEmptyString(data.inviterName, 1, 80)
+        && isOptionalString(data, 'inviterL2Id', 128)
+        && isOptionalString(data, 'inviterL3Id', 128)
+        && isValidAncestorList(data.ancestorIds, 3)
+        && data.ancestorIds.size() >= 1
+        && data.ancestorIds[0] == data.inviterId
+        && data.invitedUserId == invitedUid
+        && isValidUserCode(data.invitedUserCode)
+        && isNonEmptyString(data.invitedDisplayName, 1, 80)
+        && isValidPlanCode(data.invitedPlan)
+        && data.totalRechargeCents is int && data.totalRechargeCents >= 0
+        && data.rechargeCount is int && data.rechargeCount >= 0
+        && data.firstChargeDone is bool
+        && data.rewardCents is int && data.rewardCents >= 0
+        && data.rewardStatus is string && data.rewardStatus in ['pending', 'paid']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidKbNotification(data) {
+      let reqKeys = ['audience', 'type', 'title', 'titlePt', 'message', 'messagePt', 'isRead', 'createdAt'];
+      let allKeys = ['audience', 'targetUserId', 'senderUserId', 'type', 'title', 'titlePt', 'message', 'messagePt', 'data', 'isRead', 'createdAt'];
+      return data.keys().hasAll(reqKeys)
+        && data.keys().hasOnly(allKeys)
+        && data.audience is string && data.audience in ['user', 'admins']
+        && ((data.audience == 'user' && ('targetUserId' in data) && isValidId(data.targetUserId))
+          || (data.audience == 'admins' && isNullOrAbsent(data, 'targetUserId')))
+        && isOptionalString(data, 'senderUserId', 128)
+        && data.type is string && data.type in [
+          'withdrawal_request', 'recharge_request', 'plan_request', 'vip_activated',
+          'recharge_approved', 'recharge_rejected', 'withdrawal_sent', 'withdrawal_rejected',
+          'task_approved', 'task_rejected', 'plan_promoted', 'balance_adjusted',
+          'invitation_reward', 'system'
+        ]
+        && isNonEmptyString(data.title, 2, 160)
+        && isNonEmptyString(data.titlePt, 2, 160)
+        && isNonEmptyString(data.message, 2, 800)
+        && isNonEmptyString(data.messagePt, 2, 800)
+        && (!('data' in data) || data.data == null || (data.data is map && data.data.size() <= 20))
+        && data.isRead is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidKbSettings(data) {
+      let reqKeys = [
+        'appName', 'announcement', 'announcementPt',
+        'minRechargeBep20Cents', 'maxRechargeBep20Cents',
+        'minWithdrawalCents', 'maxWithdrawalCents',
+        'withdrawalFeeBps', 'dailyTaskLimit', 'bep20Address',
+        'seeded', 'updatedAt'
+      ];
+      let allKeys = [
+        'appName', 'announcement', 'announcementPt',
+        'minRechargeBep20Cents', 'maxRechargeBep20Cents',
+        'minRechargePolCents', 'maxRechargePolCents',
+        'minRechargeTrc20Cents', 'maxRechargeTrc20Cents',
+        'minWithdrawalCents', 'maxWithdrawalCents',
+        'withdrawalFeeBps', 'dailyTaskLimit',
+        'bep20Address', 'polAddress', 'trc20Address',
+        'seeded', 'updatedAt'
+      ];
+      let polAddrOk = isNullOrAbsent(data, 'polAddress') || isValidUsdtAddressShort('POL', data.polAddress);
+      let trcAddrOk = isNullOrAbsent(data, 'trc20Address') || isValidUsdtAddressShort('TRC20', data.trc20Address);
+      let polMinOk = isNullOrAbsent(data, 'minRechargePolCents') || (data.minRechargePolCents is int && data.minRechargePolCents >= 100);
+      let polMaxOk = isNullOrAbsent(data, 'maxRechargePolCents') || (data.maxRechargePolCents is int && data.maxRechargePolCents >= 100 && (isNullOrAbsent(data, 'minRechargePolCents') || data.maxRechargePolCents >= data.minRechargePolCents));
+      let trcMinOk = isNullOrAbsent(data, 'minRechargeTrc20Cents') || (data.minRechargeTrc20Cents is int && data.minRechargeTrc20Cents >= 100);
+      let trcMaxOk = isNullOrAbsent(data, 'maxRechargeTrc20Cents') || (data.maxRechargeTrc20Cents is int && data.maxRechargeTrc20Cents >= 100 && (isNullOrAbsent(data, 'minRechargeTrc20Cents') || data.maxRechargeTrc20Cents >= data.minRechargeTrc20Cents));
+      return data.keys().hasAll(reqKeys)
+        && data.keys().hasOnly(allKeys)
+        && isNonEmptyString(data.appName, 2, 60)
+        && isNonEmptyString(data.announcement, 1, 400)
+        && isNonEmptyString(data.announcementPt, 1, 400)
+        && data.minRechargeBep20Cents is int && data.minRechargeBep20Cents >= 100
+        && data.maxRechargeBep20Cents is int && data.maxRechargeBep20Cents >= data.minRechargeBep20Cents
+        && polMinOk
+        && polMaxOk
+        && trcMinOk
+        && trcMaxOk
+        && data.minWithdrawalCents is int && data.minWithdrawalCents >= 100
+        && data.maxWithdrawalCents is int && data.maxWithdrawalCents >= data.minWithdrawalCents
+        && data.withdrawalFeeBps is int && data.withdrawalFeeBps >= 0 && data.withdrawalFeeBps <= 5000
+        && data.dailyTaskLimit is int && data.dailyTaskLimit >= 1 && data.dailyTaskLimit <= 100
+        && isValidUsdtAddressShort('BEP20', data.bep20Address)
+        && polAddrOk
+        && trcAddrOk
+        && data.seeded is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidKbAdminLog(data) {
+      let reqKeys = ['adminId', 'adminEmail', 'action', 'reason', 'ip', 'createdAt'];
+      let allKeys = ['adminId', 'adminEmail', 'action', 'targetUserId', 'targetUserCode', 'oldValue', 'newValue', 'reason', 'ip', 'createdAt'];
+      return data.keys().hasAll(reqKeys)
+        && data.keys().hasOnly(allKeys)
+        && isValidId(data.adminId)
+        && isValidEmail(data.adminEmail)
+        && isNonEmptyString(data.action, 2, 100)
+        && isOptionalString(data, 'targetUserId', 128)
+        && isOptionalString(data, 'targetUserCode', 16)
+        && isOptionalString(data, 'oldValue', 2000)
+        && isOptionalString(data, 'newValue', 2000)
+        && isNonEmptyString(data.reason, 1, 500)
+        && isNonEmptyString(data.ip, 1, 100)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidKbDailyTaskCount(data, countId) {
+      let keys = ['userId', 'dayKey', 'count', 'updatedAt'];
+      return data.keys().hasAll(keys)
+        && data.keys().hasOnly(keys)
+        && isValidId(data.userId)
+        && isValidDayKey(data.dayKey)
+        && countId == (data.userId + '__' + data.dayKey)
+        && data.count is int && data.count >= 1 && data.count <= 100
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidKbSupportMessage(data) {
+      let keys = ['userId', 'userCode', 'userName', 'senderRole', 'body', 'createdAt'];
+      return data.keys().hasAll(keys)
+        && data.keys().hasOnly(keys)
+        && isValidId(data.userId)
+        && isValidUserCode(data.userCode)
+        && isNonEmptyString(data.userName, 1, 120)
+        && data.senderRole is string && data.senderRole in ['user', 'admin']
+        && isNonEmptyString(data.body, 1, 1000)
+        && data.createdAt is timestamp;
+    }
+
+    // ------------------------------------------------------------------------
+    // Collection Rules
+    // ------------------------------------------------------------------------
+    match /kb_users/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerifiedUser()
+        && isValidId(uid)
+        && isValidKbUser(incoming(), uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isOwner(uid)
+            && hasTokenEmail()
+            && incoming().email.lower() == request.auth.token.email.lower()
+            && (!isPhoneAccount() || incoming().phone.replace('^\\+', '') == request.auth.token.email.split('@')[0])
+            && incoming().role == 'user'
+            && incoming().status == 'active'
+            && incoming().currentPlan == 'NONE'
+            && isNullOrAbsent(incoming(), 'internStartedAt')
+            && isNullOrAbsent(incoming(), 'internExpiresAt')
+            && incoming().completedTasksCount == 0
+            && incoming().approvedTasksCount == 0
+            && incoming().rejectedTasksCount == 0
+            && incoming().hasFundPassword == false
+            && isNullOrAbsent(incoming(), 'savedWithdrawNetwork')
+            && isNullOrAbsent(incoming(), 'savedWithdrawAddress')
+            && hasValidReferralOnCreate(uid)
+            && hasValidNewUserCode(incoming().userCode)
+            && existsAfter(/databases/$(database)/documents/kb_wallets/$(uid))
+            && existsAfter(/databases/$(database)/documents/kb_invite_codes/$(incoming().invitationCode))
+            && existsAfter(/databases/$(database)/documents/kb_unique_phones/$(incoming().phone.replace('^\\+', '')))
+          ) || isAdmin()
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidId(uid)
+        && ('updatedAt' in incoming()) && incoming().updatedAt == request.time
+        && (
+          // Action: owner activates a single paid VIP plan (locks exact depositCents; strictly 3 keys affected)
+          canOwnerActivateVipUser(uid)
+          // Action: owner manually activates Intern VIP once (0 USDT, 90-day clock; strictly 5 keys affected)
+          || canOwnerActivateInternUser(uid)
+          // Full-document validated profile & admin update paths
+          || (
+            isValidKbUser(incoming(), uid)
+            && incoming().uid == existing().uid
+            && incoming().userCode == existing().userCode
+            && incoming().email == existing().email
+            && incoming().invitationCode == existing().invitationCode
+            && incoming().createdAt == existing().createdAt
+            && (
+              // Action: owner updates safe profile fields & withdrawal method
+              (
+                request.auth.uid == uid
+                && existing().status == 'active'
+                && incoming().role == existing().role
+                && incoming().status == existing().status
+                && incoming().currentPlan == existing().currentPlan
+                && incoming().completedTasksCount == existing().completedTasksCount
+                && incoming().approvedTasksCount == existing().approvedTasksCount
+                && incoming().rejectedTasksCount == existing().rejectedTasksCount
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'name', 'avatarKey', 'savedWithdrawNetwork', 'savedWithdrawAddress',
+                  'hasFundPassword', 'preferredLanguage', 'updatedAt'
+                ])
+                && (
+                  !incoming().diff(existing()).affectedKeys().hasAny(['savedWithdrawNetwork', 'savedWithdrawAddress'])
+                  || isNullOrAbsent(incoming(), 'savedWithdrawNetwork')
+                  || isActiveNetworkShort(incoming().savedWithdrawNetwork)
+                )
+                && (existing().hasFundPassword != true || incoming().hasFundPassword == true)
+                && (
+                  incoming().hasFundPassword != true
+                  || existing().hasFundPassword == true
+                  || exists(/databases/$(database)/documents/kb_user_secrets/$(uid))
+                  || existsAfter(/databases/$(database)/documents/kb_user_secrets/$(uid))
+                )
+              )
+              // Action: admin promotes plan, toggles status, or updates task counters
+              || (
+                isAdmin()
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'name', 'phone', 'currentPlan', 'planEffectiveDate',
+                  'internStartedAt', 'internExpiresAt', 'status',
+                  'completedTasksCount', 'approvedTasksCount', 'rejectedTasksCount',
+                  'updatedAt'
+                ])
+              )
+            )
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    match /kb_user_secrets/{uid} {
+      allow get: if isValidId(uid) && isOwner(uid);
+      allow list: if false;
+      allow create, update: if isOwner(uid)
+        && isValidId(uid)
+        && isValidKbUserSecret(incoming(), uid)
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /kb_wallets/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerifiedUser()
+        && isValidId(uid)
+        && isValidKbWallet(incoming(), uid)
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isOwner(uid)
+            && incoming().balanceCents == 0
+            && intOrZero(incoming(), 'rechargeBalanceCents') == 0
+            && intOrZero(incoming(), 'vipActivatedDepositCents') == 0
+            && intOrZero(incoming(), 'internLockedCents') == 0
+            && incoming().frozenCents == 0
+            && incoming().totalIncomeCents == 0
+            && incoming().totalFundIncomeCents == 0
+            && incoming().totalInvitationCents == 0
+            && incoming().totalRechargeCents == 0
+            && incoming().totalWithdrawalCents == 0
+            && isNullOrAbsent(incoming(), 'lastWithdrawalId')
+            && isNullOrAbsent(incoming(), 'lastVipTxId')
+            && isNullOrAbsent(incoming(), 'lastVipSweepTxId')
+            && isNullOrAbsent(incoming(), 'lastInternUnlockTxId')
+          ) || isAdmin()
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidId(uid)
+        && ('updatedAt' in incoming()) && incoming().updatedAt == request.time
+        && (
+          // Action: owner atomically deducts exact depositCents (consuming legacy rechargeBalanceCents first, then balanceCents) and locks it in vipActivatedDepositCents
+          canOwnerActivateVipWallet(uid)
+          // Full-document validated wallet update paths
+          || (
+            isValidKbWallet(incoming(), uid)
+            && incoming().userId == existing().userId
+            && (
+              // Action: owner atomically freezes balance into frozenCents alongside a pending withdrawal
+              (
+                request.auth.uid == uid
+                && incoming().diff(existing()).affectedKeys().hasOnly(['balanceCents', 'frozenCents', 'lastWithdrawalId', 'updatedAt'])
+                && !isNullOrAbsent(incoming(), 'lastWithdrawalId')
+                && incoming().balanceCents < existing().balanceCents
+                && incoming().frozenCents > existing().frozenCents
+                && (incoming().balanceCents + incoming().frozenCents) == (existing().balanceCents + existing().frozenCents)
+                && existsAfter(/databases/$(database)/documents/kb_withdrawal_requests/$(incoming().lastWithdrawalId))
+                && getAfter(/databases/$(database)/documents/kb_withdrawal_requests/$(incoming().lastWithdrawalId)).data.userId == request.auth.uid
+                && getAfter(/databases/$(database)/documents/kb_withdrawal_requests/$(incoming().lastWithdrawalId)).data.status == 'pending'
+                && getAfter(/databases/$(database)/documents/kb_withdrawal_requests/$(incoming().lastWithdrawalId)).data.amountCents == (existing().balanceCents - incoming().balanceCents)
+              )
+              // Action: owner atomically releases internLockedCents to balanceCents after 90 days
+              || (request.auth.uid == uid && canOwnerUnlockInternWallet(uid))
+              // Action: verified admin updates a wallet on approval/refund/adjustment (audited via kb_transactions & kb_admin_logs)
+              || (
+                isAdmin()
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'balanceCents', 'rechargeBalanceCents', 'vipActivatedDepositCents', 'internLockedCents',
+                  'frozenCents', 'totalIncomeCents', 'totalFundIncomeCents',
+                  'totalInvitationCents', 'totalRechargeCents', 'totalWithdrawalCents', 'updatedAt'
+                ])
+              )
+            )
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    match /kb_transactions/{txId} {
+      allow get: if isValidId(txId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.userId == request.auth.uid);
+
+      allow create: if isVerifiedUser()
+        && isValidId(txId)
+        && isValidKbTransaction(incoming())
+        && incoming().createdAt == request.time
+        && (
+          // Action: owner atomically records vip_activation debit tied to wallet & plan activation
+          (incoming().type == 'vip_activation' && canOwnerCreateVipTx(txId))
+          // Action: owner atomically records withdrawal_freeze tied to a new withdrawal
+          || (
+            incoming().userId == request.auth.uid
+            && incoming().type == 'withdrawal_freeze'
+            && incoming().amountCents < 0
+            && isNullOrAbsent(incoming(), 'adminId')
+            && incoming().balanceAfterCents == (incoming().balanceBeforeCents + incoming().amountCents)
+            && incoming().balanceBeforeCents == get(/databases/$(database)/documents/kb_wallets/$(request.auth.uid)).data.balanceCents
+            && incoming().balanceAfterCents == getAfter(/databases/$(database)/documents/kb_wallets/$(request.auth.uid)).data.balanceCents
+            && incoming().userCode == get(/databases/$(database)/documents/kb_users/$(request.auth.uid)).data.userCode
+            && existsAfter(/databases/$(database)/documents/kb_withdrawal_requests/$(incoming().referenceId))
+            && getAfter(/databases/$(database)/documents/kb_withdrawal_requests/$(incoming().referenceId)).data.userId == request.auth.uid
+            && getAfter(/databases/$(database)/documents/kb_withdrawal_requests/$(incoming().referenceId)).data.freezeTxId == txId
+            && getAfter(/databases/$(database)/documents/kb_withdrawal_requests/$(incoming().referenceId)).data.amountCents == (0 - incoming().amountCents)
+          )
+          // Action: owner atomically records intern_unlock credit after 90-day period
+          || (incoming().type == 'intern_unlock' && canOwnerCreateInternUnlockTx(txId))
+          // Action: verified admin inserts audited ledger entry (single-admin mode allowed; adminId must match caller)
+          || (
+            isAdmin()
+            && incoming().adminId == request.auth.uid
+          )
+        );
+
+      allow update, delete: if false;
+    }
+
+    match /kb_recharge_requests/{requestId} {
+      allow get: if isValidId(requestId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.userId == request.auth.uid);
+
+      allow create: if isVerifiedUser()
+        && isValidId(requestId)
+        && isValidKbRecharge(incoming())
+        && isActiveMethod(incoming().method)
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'pending'
+        && isNullOrAbsent(incoming(), 'adminId')
+        && isNullOrAbsent(incoming(), 'adminNote')
+        && isNullOrAbsent(incoming(), 'reviewedAt')
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isActiveUser(request.auth.uid)
+        && incoming().userCode == get(/databases/$(database)/documents/kb_users/$(request.auth.uid)).data.userCode
+        && hasValidRechargeBounds(incoming().method, incoming().amountCents, incoming().walletAddressShown)
+        && existsAfter(/databases/$(database)/documents/kb_unique_tx_hashes/$(incoming().txHash))
+        && existsAfter(/databases/$(database)/documents/kb_unique_proof_hashes/$(incoming().proofSha256));
+
+      allow update: if isAdmin()
+        && isValidId(requestId)
+        && isValidKbRecharge(incoming())
+        && existing().status == 'pending'
+        && incoming().status in ['approved', 'rejected']
+        && incoming().adminId == request.auth.uid
+        && incoming().reviewedAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdAt == existing().createdAt
+        && incoming().userId == existing().userId
+        && incoming().amountCents == existing().amountCents
+        && incoming().txHash == existing().txHash
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'adminId', 'adminNote', 'reviewedAt', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    match /kb_withdrawal_requests/{requestId} {
+      allow get: if isValidId(requestId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.userId == request.auth.uid);
+
+      allow create: if isVerifiedUser()
+        && isValidId(requestId)
+        && isValidKbWithdrawal(incoming())
+        && isActiveMethod(incoming().method)
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'pending'
+        && isNullOrAbsent(incoming(), 'adminId')
+        && isNullOrAbsent(incoming(), 'adminTxHash')
+        && isNullOrAbsent(incoming(), 'adminProofUrl')
+        && isNullOrAbsent(incoming(), 'adminProofSha256')
+        && isNullOrAbsent(incoming(), 'adminNote')
+        && isNullOrAbsent(incoming(), 'reviewedAt')
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isActiveUser(request.auth.uid)
+        && exists(/databases/$(database)/documents/kb_user_secrets/$(request.auth.uid))
+        && hasValidWithdrawalTerms(incoming())
+        && getAfter(/databases/$(database)/documents/kb_wallets/$(request.auth.uid)).data.lastWithdrawalId == requestId
+        && existsAfter(/databases/$(database)/documents/kb_transactions/$(incoming().freezeTxId));
+
+      allow update: if isAdmin()
+        && isValidId(requestId)
+        && isValidKbWithdrawal(incoming())
+        && existing().status == 'pending'
+        && incoming().adminId == request.auth.uid
+        && incoming().reviewedAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdAt == existing().createdAt
+        && incoming().userId == existing().userId
+        && incoming().amountCents == existing().amountCents
+        && incoming().withdrawalAddress == existing().withdrawalAddress
+        && (
+          // Action: mark sent (requires admin tx hash + proof lock)
+          (
+            incoming().status == 'sent'
+            && !isNullOrAbsent(incoming(), 'adminTxHash')
+            && !isNullOrAbsent(incoming(), 'adminProofUrl')
+            && !isNullOrAbsent(incoming(), 'adminProofSha256')
+            && existsAfter(/databases/$(database)/documents/kb_unique_tx_hashes/$(incoming().adminTxHash))
+            && existsAfter(/databases/$(database)/documents/kb_unique_proof_hashes/$(incoming().adminProofSha256))
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'adminId', 'adminTxHash', 'adminProofUrl', 'adminProofSha256',
+              'adminNote', 'reviewedAt', 'updatedAt'
+            ])
+          )
+          // Action: reject withdrawal (mandatory note)
+          || (
+            incoming().status == 'rejected'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'adminId', 'adminNote', 'reviewedAt', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    match /kb_tasks/{taskId} {
+      allow get: if isValidId(taskId) && (isAdmin() || (isVerifiedUser() && existing().isActive == true && hasActiveTaskPlan(request.auth.uid)));
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.isActive == true && hasActiveTaskPlan(request.auth.uid));
+
+      allow create: if isAdmin()
+        && isValidId(taskId)
+        && isValidKbTask(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isAdmin()
+        && isValidId(taskId)
+        && isValidKbTask(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'titlePt', 'description', 'descriptionPt', 'network', 'actionType',
+          'linkUrl', 'rewardCents', 'planRequired', 'isActive', 'sortOrder', 'updatedAt'
+        ]);
+
+      allow delete: if isValidId(taskId) && isAdmin();
+    }
+
+    match /kb_task_opens/{openId} {
+      allow get: if isValidId(openId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.userId == request.auth.uid);
+
+      allow create: if isVerifiedUser()
+        && isValidId(openId)
+        && incoming().keys().hasAll(['userId', 'taskId', 'dayKey', 'openedAt'])
+        && incoming().keys().hasOnly(['userId', 'taskId', 'dayKey', 'openedAt'])
+        && incoming().userId == request.auth.uid
+        && isValidId(incoming().taskId)
+        && isValidDayKey(incoming().dayKey)
+        && openId == (request.auth.uid + '__' + incoming().taskId + '__' + incoming().dayKey)
+        && incoming().openedAt == request.time
+        && hasActiveTaskPlan(request.auth.uid)
+        && underDailyTaskLimit(request.auth.uid, incoming().dayKey)
+        && exists(/databases/$(database)/documents/kb_tasks/$(incoming().taskId))
+        && get(/databases/$(database)/documents/kb_tasks/$(incoming().taskId)).data.isActive == true;
+
+      allow update, delete: if false;
+    }
+
+    match /kb_daily_task_counts/{countId} {
+      allow get: if isValidId(countId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.userId == request.auth.uid);
+
+      allow create: if isVerifiedUser()
+        && isValidId(countId)
+        && isValidKbDailyTaskCount(incoming(), countId)
+        && incoming().userId == request.auth.uid
+        && incoming().count == 1
+        && incoming().updatedAt == request.time
+        && hasActiveTaskPlan(request.auth.uid)
+        && incoming().count <= activePlanData(request.auth.uid).dailyTasks;
+
+      allow update: if isVerifiedUser()
+        && isValidId(countId)
+        && isValidKbDailyTaskCount(incoming(), countId)
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().dayKey == existing().dayKey
+        && incoming().count == existing().count + 1
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['count', 'updatedAt'])
+        && hasActiveTaskPlan(request.auth.uid)
+        && incoming().count <= activePlanData(request.auth.uid).dailyTasks;
+
+      allow delete: if false;
+    }
+
+    match /kb_task_submissions/{subId} {
+      allow get: if isValidId(subId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.userId == request.auth.uid);
+
+      allow create: if isVerifiedUser()
+        && isValidId(subId)
+        && isValidKbTaskSubmission(incoming(), subId)
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'pending'
+        && isNullOrAbsent(incoming(), 'adminId')
+        && isNullOrAbsent(incoming(), 'adminNote')
+        && isNullOrAbsent(incoming(), 'reviewedAt')
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && hasActiveTaskPlan(request.auth.uid)
+        && ('rating' in incoming()) && incoming().rating is int && incoming().rating >= 1 && incoming().rating <= 5
+        && ('isInternReward' in incoming()) && incoming().isInternReward == (get(/databases/$(database)/documents/kb_users/$(request.auth.uid)).data.currentPlan == 'INTERN')
+        && exists(/databases/$(database)/documents/kb_tasks/$(incoming().taskId))
+        && get(/databases/$(database)/documents/kb_tasks/$(incoming().taskId)).data.isActive == true
+        && matchesTaskAndUser(incoming())
+        && exists(/databases/$(database)/documents/kb_task_opens/$(subId))
+        && incoming().linkOpenedAt == get(/databases/$(database)/documents/kb_task_opens/$(subId)).data.openedAt
+        && existsAfter(/databases/$(database)/documents/kb_unique_proof_hashes/$(incoming().proofSha256))
+        && existsAfter(/databases/$(database)/documents/kb_daily_task_counts/$(request.auth.uid + '__' + incoming().dayKey))
+        && (
+          (!exists(/databases/$(database)/documents/kb_daily_task_counts/$(request.auth.uid + '__' + incoming().dayKey))
+            && getAfter(/databases/$(database)/documents/kb_daily_task_counts/$(request.auth.uid + '__' + incoming().dayKey)).data.count == 1) ||
+          (exists(/databases/$(database)/documents/kb_daily_task_counts/$(request.auth.uid + '__' + incoming().dayKey))
+            && getAfter(/databases/$(database)/documents/kb_daily_task_counts/$(request.auth.uid + '__' + incoming().dayKey)).data.count == get(/databases/$(database)/documents/kb_daily_task_counts/$(request.auth.uid + '__' + incoming().dayKey)).data.count + 1)
+        )
+        && incoming().rewardCents == activePlanData(request.auth.uid).rewardPerTaskCents;
+
+      allow update: if isAdmin()
+        && isValidId(subId)
+        && isValidKbTaskSubmission(incoming(), subId)
+        && existing().status == 'pending'
+        && incoming().status in ['approved', 'rejected']
+        && incoming().adminId == request.auth.uid
+        && incoming().reviewedAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().createdAt == existing().createdAt
+        && incoming().userId == existing().userId
+        && incoming().taskId == existing().taskId
+        && incoming().dayKey == existing().dayKey
+        && incoming().rewardCents == existing().rewardCents
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'adminId', 'adminNote', 'reviewedAt', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    match /kb_plans/{planCode} {
+      allow get: if isValidId(planCode) && (isAdmin() || (isVerifiedUser() && existing().isActive == true));
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.isActive == true);
+      allow create, update: if isAdmin()
+        && isValidKbPlan(incoming(), planCode)
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /kb_plan_requests/{reqId} {
+      allow get: if isValidId(reqId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.userId == request.auth.uid);
+
+      allow create: if isVerifiedUser()
+        && isValidId(reqId)
+        && isValidKbPlanRequest(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'pending'
+        && isNullOrAbsent(incoming(), 'adminId')
+        && isNullOrAbsent(incoming(), 'adminNote')
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/kb_plans/$(incoming().toPlan))
+        && get(/databases/$(database)/documents/kb_plans/$(incoming().toPlan)).data.isActive == true
+        && hasValidPlanRequestCreate(incoming());
+
+      allow update: if isAdmin()
+        && isValidId(reqId)
+        && isValidKbPlanRequest(incoming())
+        && existing().status == 'pending'
+        && incoming().status in ['approved', 'rejected']
+        && incoming().adminId == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminId', 'adminNote', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    match /kb_invitations/{invitedUid} {
+      allow get: if isValidId(invitedUid) && (
+        isAdmin() || (isVerifiedUser() && (existing().invitedUserId == request.auth.uid || request.auth.uid in existing().ancestorIds))
+      );
+      allow list: if isAdmin() || (isVerifiedUser() && request.auth.uid in resource.data.ancestorIds);
+
+      allow create: if isVerifiedUser()
+        && isValidId(invitedUid)
+        && isValidKbInvitation(incoming(), invitedUid)
+        && incoming().invitedUserId == request.auth.uid
+        && incoming().inviterId != request.auth.uid
+        && exists(/databases/$(database)/documents/kb_users/$(incoming().inviterId))
+        && incoming().totalRechargeCents == 0
+        && incoming().rechargeCount == 0
+        && incoming().firstChargeDone == false
+        && incoming().rewardCents == 0
+        && incoming().rewardStatus == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/kb_users/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/kb_users/$(request.auth.uid)).data.invitedBy == incoming().inviterId
+        && getAfter(/databases/$(database)/documents/kb_users/$(request.auth.uid)).data.userCode == incoming().invitedUserCode
+        && getAfter(/databases/$(database)/documents/kb_users/$(request.auth.uid)).data.ancestorIds == incoming().ancestorIds;
+
+      allow update: if isVerifiedUser()
+        && isValidId(invitedUid)
+        && isValidKbInvitation(incoming(), invitedUid)
+        && incoming().inviterId == existing().inviterId
+        && incoming().invitedUserId == existing().invitedUserId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isOwner(invitedUid)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['invitedPlan', 'updatedAt'])
+            && exists(/databases/$(database)/documents/kb_users/$(invitedUid))
+            && incoming().invitedPlan == get(/databases/$(database)/documents/kb_users/$(invitedUid)).data.currentPlan
+          )
+          || (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'invitedPlan', 'totalRechargeCents', 'rechargeCount',
+              'firstChargeDone', 'rewardCents', 'rewardStatus', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    match /kb_invite_codes/{code} {
+      allow get: if isVerifiedUser() && isValidInviteCode(code);
+      allow list: if isAdmin();
+
+      allow create: if isVerifiedUser()
+        && isValidInviteCode(code)
+        && incoming().keys().hasAll(['code', 'ownerUid', 'ownerCode', 'ownerDisplayName', 'ancestorIds', 'createdAt'])
+        && incoming().keys().hasOnly(['code', 'ownerUid', 'ownerCode', 'ownerDisplayName', 'ancestorIds', 'createdAt'])
+        && incoming().code == code
+        && incoming().ownerUid == request.auth.uid
+        && isValidUserCode(incoming().ownerCode)
+        && isNonEmptyString(incoming().ownerDisplayName, 1, 80)
+        && isValidAncestorList(incoming().ancestorIds, 3)
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/kb_users/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/kb_users/$(request.auth.uid)).data.invitationCode == code
+        && getAfter(/databases/$(database)/documents/kb_users/$(request.auth.uid)).data.userCode == incoming().ownerCode;
+
+      allow update, delete: if false;
+    }
+
+    match /kb_admin_logs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(logId)
+        && isValidKbAdminLog(incoming())
+        && incoming().adminId == request.auth.uid
+        && hasTokenEmail()
+        && incoming().adminEmail.lower() == request.auth.token.email.lower()
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /kb_notifications/{notifId} {
+      allow get: if isValidId(notifId) && (
+        isAdmin() || (isVerifiedUser() && existing().audience == 'user' && existing().targetUserId == request.auth.uid)
+      );
+      allow list: if isAdmin() || (
+        isVerifiedUser() && resource.data.audience == 'user' && resource.data.targetUserId == request.auth.uid
+      );
+
+      allow create: if isVerifiedUser()
+        && isValidId(notifId)
+        && isValidKbNotification(incoming())
+        && incoming().createdAt == request.time
+        && (
+          isAdmin()
+          || (
+            incoming().audience == 'admins'
+            && incoming().senderUserId == request.auth.uid
+            && incoming().isRead == false
+            && ('data' in incoming()) && incoming().data is map
+            && ('requestId' in incoming().data) && isValidId(incoming().data.requestId)
+            && (
+              (incoming().type == 'withdrawal_request' && isFreshOwnedPath(/databases/$(database)/documents/kb_withdrawal_requests/$(incoming().data.requestId))) ||
+              (incoming().type == 'recharge_request' && isFreshOwnedPath(/databases/$(database)/documents/kb_recharge_requests/$(incoming().data.requestId))) ||
+              (incoming().type == 'plan_request' && isFreshOwnedPath(/databases/$(database)/documents/kb_plan_requests/$(incoming().data.requestId))) ||
+              (
+                incoming().type == 'vip_activated'
+                && (
+                  (
+                    notifId == ('ntf_vip_' + incoming().data.requestId)
+                    && exists(/databases/$(database)/documents/kb_transactions/$(incoming().data.requestId))
+                    && get(/databases/$(database)/documents/kb_transactions/$(incoming().data.requestId)).data.userId == request.auth.uid
+                    && get(/databases/$(database)/documents/kb_transactions/$(incoming().data.requestId)).data.type == 'vip_activation'
+                  ) || (
+                    notifId == ('ntf_intern_' + request.auth.uid)
+                    && incoming().data.requestId == request.auth.uid
+                    && exists(/databases/$(database)/documents/kb_users/$(request.auth.uid))
+                    && get(/databases/$(database)/documents/kb_users/$(request.auth.uid)).data.currentPlan == 'INTERN'
+                  )
+                )
+              )
+            )
+          )
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidId(notifId)
+        && isValidKbNotification(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().audience == existing().audience
+        && incoming().diff(existing()).affectedKeys().hasOnly(['isRead'])
+        && (
+          isAdmin()
+          || (existing().audience == 'user' && existing().targetUserId == request.auth.uid && incoming().isRead == true)
+        );
+
+      allow delete: if isValidId(notifId) && isAdmin();
+    }
+
+    match /kb_settings/{docId} {
+      allow get: if isVerifiedUser() && docId == 'global';
+      allow list: if false;
+      allow create, update: if isAdmin()
+        && docId == 'global'
+        && isValidKbSettings(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /kb_address_logs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(logId)
+        && incoming().keys().hasAll(['network', 'oldAddress', 'newAddress', 'adminId', 'adminEmail', 'reason', 'createdAt'])
+        && incoming().keys().hasOnly(['network', 'oldAddress', 'newAddress', 'adminId', 'adminEmail', 'reason', 'createdAt'])
+        && isActiveNetworkShort(incoming().network)
+        && incoming().oldAddress is string && incoming().oldAddress.size() <= 80
+        && isValidUsdtAddressShort(incoming().network, incoming().newAddress)
+        && incoming().adminId == request.auth.uid
+        && hasTokenEmail()
+        && incoming().adminEmail.lower() == request.auth.token.email.lower()
+        && isNonEmptyString(incoming().reason, 1, 300)
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /kb_support_messages/{msgId} {
+      allow get: if isValidId(msgId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.userId == request.auth.uid);
+      allow create: if isVerifiedUser()
+        && isValidId(msgId)
+        && isValidKbSupportMessage(incoming())
+        && incoming().createdAt == request.time
+        && (
+          (incoming().senderRole == 'user' && incoming().userId == request.auth.uid)
+          || (incoming().senderRole == 'admin' && isAdmin())
+        );
+      allow update, delete: if false;
+    }
+
+    match /kb_lucky_claims/{claimId} {
+      allow get: if isValidId(claimId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.userId == request.auth.uid);
+      allow create: if isVerifiedUser()
+        && isValidId(claimId)
+        && incoming().keys().hasAll(['userId', 'dayKey', 'rewardLabel', 'status', 'createdAt'])
+        && incoming().keys().hasOnly(['userId', 'dayKey', 'rewardLabel', 'status', 'createdAt'])
+        && incoming().userId == request.auth.uid
+        && isValidDayKey(incoming().dayKey)
+        && claimId == (request.auth.uid + '__' + incoming().dayKey)
+        && isNonEmptyString(incoming().rewardLabel, 1, 120)
+        && incoming().status == 'claimed'
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // ------------------------------------------------------------------------
+    // Supporting RBAC, Counters & Uniqueness Locks
+    // ------------------------------------------------------------------------
+    match /kb_admins/{adminId} {
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(adminId)
+        && incoming().keys().hasAll(['email', 'grantedBy', 'createdAt'])
+        && incoming().keys().hasOnly(['email', 'grantedBy', 'createdAt'])
+        && isValidEmail(incoming().email)
+        && incoming().grantedBy == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /kb_admin_secrets/{adminId} {
+      allow get: if isValidId(adminId) && isAdmin() && isOwner(adminId);
+      allow list: if false;
+      allow create, update: if isAdmin()
+        && isOwner(adminId)
+        && incoming().keys().hasAll(['uid', 'actionPasscodeHash', 'updatedAt'])
+        && incoming().keys().hasOnly(['uid', 'actionPasscodeHash', 'updatedAt'])
+        && incoming().uid == adminId
+        && incoming().actionPasscodeHash is string
+        && incoming().actionPasscodeHash.size() >= 59 && incoming().actionPasscodeHash.size() <= 100
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isAdmin();
+      allow write: if false;
+    }
+
+    match /kb_counters/{counterId} {
+      allow get: if isVerifiedUser() && counterId == 'users';
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && counterId == 'users'
+        && incoming().keys().hasAll(['seq', 'updatedAt'])
+        && incoming().keys().hasOnly(['seq', 'updatedAt'])
+        && incoming().seq == 4524
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/kb_users/$(request.auth.uid));
+      allow update: if isVerifiedUser()
+        && counterId == 'users'
+        && incoming().keys().hasAll(['seq', 'updatedAt'])
+        && incoming().keys().hasOnly(['seq', 'updatedAt'])
+        && (existing().seq < 4524 ? incoming().seq == 4524 : incoming().seq == existing().seq + 1)
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['seq', 'updatedAt'])
+        && !exists(/databases/$(database)/documents/kb_users/$(request.auth.uid))
+        && existsAfter(/databases/$(database)/documents/kb_users/$(request.auth.uid));
+      allow delete: if false;
+    }
+
+    match /kb_unique_tx_hashes/{txHash} {
+      allow get: if isValidTransactionId(txHash) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser()
+        && isValidTransactionId(txHash)
+        && incoming().keys().hasAll(['sourceType', 'sourceId', 'network', 'createdBy', 'createdAt'])
+        && incoming().keys().hasOnly(['sourceType', 'sourceId', 'network', 'createdBy', 'createdAt'])
+        && incoming().sourceType is string && incoming().sourceType in ['recharge', 'withdrawal']
+        && isValidId(incoming().sourceId)
+        && isValidMethod(incoming().network)
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && (
+          (
+            incoming().sourceType == 'recharge'
+            && isActiveMethod(incoming().network)
+            && isFreshOwnedPath(/databases/$(database)/documents/kb_recharge_requests/$(incoming().sourceId))
+            && getAfter(/databases/$(database)/documents/kb_recharge_requests/$(incoming().sourceId)).data.txHash == txHash
+          ) ||
+          (incoming().sourceType == 'withdrawal' && isAdmin())
+        );
+      allow update, delete: if false;
+    }
+
+    match /kb_unique_proof_hashes/{sha256} {
+      allow get: if isValidSha256(sha256) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser()
+        && isValidSha256(sha256)
+        && incoming().keys().hasAll(['sourceType', 'sourceId', 'userId', 'createdAt'])
+        && incoming().keys().hasOnly(['sourceType', 'sourceId', 'userId', 'createdAt'])
+        && incoming().sourceType is string && incoming().sourceType in ['recharge', 'task_submission', 'withdrawal_admin']
+        && isValidId(incoming().sourceId)
+        && incoming().userId == request.auth.uid
+        && incoming().createdAt == request.time
+        && (
+          (
+            incoming().sourceType == 'recharge'
+            && isFreshOwnedPath(/databases/$(database)/documents/kb_recharge_requests/$(incoming().sourceId))
+            && getAfter(/databases/$(database)/documents/kb_recharge_requests/$(incoming().sourceId)).data.proofSha256 == sha256
+          ) ||
+          (
+            incoming().sourceType == 'task_submission'
+            && isFreshOwnedPath(/databases/$(database)/documents/kb_task_submissions/$(incoming().sourceId))
+            && getAfter(/databases/$(database)/documents/kb_task_submissions/$(incoming().sourceId)).data.proofSha256 == sha256
+          ) ||
+          (incoming().sourceType == 'withdrawal_admin' && isAdmin())
+        );
+      allow update, delete: if false;
+    }
+
+    match /kb_unique_phones/{phoneKey} {
+      allow get: if isAdmin();
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser()
+        && phoneKey is string && phoneKey.size() >= 8 && phoneKey.size() <= 20 && phoneKey.matches('^[0-9]{8,20}$')
+        && incoming().keys().hasAll(['userId', 'createdAt'])
+        && incoming().keys().hasOnly(['userId', 'createdAt'])
+        && incoming().userId == request.auth.uid
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/kb_users/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/kb_users/$(request.auth.uid)).data.phone.replace('^\\+', '') == phoneKey;
+      allow update, delete: if false;
+    }
+  }
+}
